@@ -249,6 +249,23 @@ def test_verdict_classification_thresholds():
     assert classify_verdict(None, None, thresholds) == "not_found"
     assert "escalate" in VERDICT_GUIDANCE["not_found"]
     assert "unconfirmed" in VERDICT_GUIDANCE["weak"]
+    assert "exists or is missing from weak hits" in VERDICT_GUIDANCE["weak"]
+
+
+def test_mcp_instructions_cover_full_crag_protocol():
+    from flowintel.mcp_server import build_instructions
+
+    text = build_instructions("Demo").lower()
+    for term in (
+        "grade each top chunk",
+        "answer only from grade=relevant",
+        "rewrite the query once",
+        "never claim a feature exists or is missing from weak hits",
+        "abstain",
+        "escalate",
+        "not_found",
+    ):
+        assert term in text, term
 
 
 def test_search_response_verdict_and_gate_both_directions(tmp_path):

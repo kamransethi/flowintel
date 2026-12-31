@@ -158,10 +158,14 @@ Every search response carries `verdict` (`found`, `weak` or `not_found`),
    code or docs.
 
 Nearest neighbours are still returned on `weak`/`not_found` for inspection, but
-callers must follow the verdict. Grading uses the existing rerank scores (no
-extra model call, effectively zero added latency); the retry adds one search
-pass only on `weak`. The engine ships no LangChain/LangGraph dependency: CRAG is
-implemented directly over FlowIntel's calibrated retrieval stack.
+callers must follow the verdict. A `weak` result must never be used to claim a
+feature exists or is missing; verify it in code or docs. MCP server
+instructions, tool descriptions and response guidance carry the same protocol,
+so any coding agent or MCP client gets guarded behaviour by default. Grading
+uses the existing rerank scores (no extra model call, effectively zero added
+latency); the retry adds one search pass only on `weak`. The engine ships no
+LangChain/LangGraph dependency: CRAG is implemented directly over FlowIntel's
+calibrated retrieval stack.
 
 Each result carries a citation with path, spec (when known), heading/symbol
 anchor and the indexed commit SHA. HTTP mode additionally serves `GET /health`

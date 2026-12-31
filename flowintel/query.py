@@ -31,7 +31,7 @@ VERDICT_GUIDANCE = {
     ),
     "weak": (
         "Weak match only after one query-rewrite retry: do not assert an answer. Treat as unconfirmed and "
-        "verify in code or docs before answering."
+        "verify in code or docs before answering. Never claim a feature exists or is missing from weak hits."
     ),
     "not_found": (
         "Not found in the index at this SHA. Abstain from answering: do not claim the feature exists or is missing "

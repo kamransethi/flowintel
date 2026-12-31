@@ -8,6 +8,24 @@ from .config import ProjectConfig, load_config
 from .query import KnowledgeIndex
 
 
+def build_instructions(name: str) -> str:
+    return (
+        f"Read-only FlowIntel knowledge index for {name}. Before saying a {name} feature is missing, call "
+        "search_capabilities and check the capability registry. Every search runs a CRAG-style loop in the "
+        "server: retrieve (hybrid dense+BM25 RRF + cross-encoder rerank), grade each top chunk from its rerank "
+        "score (relevant/ambiguous/irrelevant), on verdict=weak rewrite the query once and re-retrieve, and "
+        "return verdict, action (answer/verify/abstain), best rerank/rrf scores, the indexed commit SHA, "
+        "guidance and crag metadata; every result carries grade and a citation with path, spec and the indexed "
+        "commit SHA. Direct-coding protocol: verdict=found means answer only from grade=relevant cited chunks "
+        "(cite path/spec/commit). verdict=weak means do not assert an answer: treat it as unconfirmed, verify "
+        "in code or docs, and never claim a feature exists or is missing from weak hits. verdict=not_found "
+        "means abstain: the item is not in the index at this SHA, so do not claim the feature exists or is "
+        "missing from this alone; escalate by searching the repository/code directly or launching an agent. If "
+        "it is found in the repository, that is a documentation/registry gap: document it and add a golden "
+        "question."
+    )
+
+
 def build_server(config: ProjectConfig, index_dir: Path | None = None):
     from mcp.server.mcpserver import MCPServer
     from mcp.types import ToolAnnotations
@@ -20,20 +38,7 @@ def build_server(config: ProjectConfig, index_dir: Path | None = None):
     )
     index = KnowledgeIndex(config, index_dir, rerank=True)
     name = config.name
-    instructions = (
-        f"Read-only FlowIntel knowledge index for {name}. Before saying a {name} feature is missing, call "
-        "search_capabilities and check the capability registry. Every search runs a CRAG-style loop: "
-        "retrieve (hybrid dense+BM25 RRF + cross-encoder rerank), grade each top chunk from its rerank "
-        "score (relevant/ambiguous/irrelevant), and on verdict=weak rewrite the query once and re-retrieve. "
-        "Every response carries verdict, action, best rerank/rrf scores, the indexed commit SHA, guidance "
-        "and crag metadata; every result carries grade and a citation with path, spec and the indexed "
-        "commit SHA. Protocol: verdict=found means answer only from grade=relevant results and cite their "
-        "path/spec/commit. verdict=weak means do not assert an answer; treat as unconfirmed and verify in "
-        "code or docs. verdict=not_found means abstain: the item is not in the index at this SHA, so do "
-        "not claim the feature exists or is missing from this alone; escalate by searching the "
-        "repository/code directly or launching an agent. If it is found in the repository, that is a "
-        "documentation/registry gap: document it and add a golden question."
-    )
+    instructions = build_instructions(name)
     server = MCPServer("flowintel", instructions=instructions)
 
     @server.tool(
