@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flow-intel"
+version = "0.0.1"
+description = "FlowIntel (flow-intel variant) placeholder package. Name reservation only; not published yet."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "LicenseRef-Proprietary" }
+authors = [{ name = "Kamran Sethi" }]
+
+[tool.setuptools.packages.find]
+include = ["flow_intel*"]

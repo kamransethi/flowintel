@@ -1,0 +1,23 @@
+{
+  "name": "Example Docs",
+  "repo": "../examples/site",
+  "branch": "main",
+  "index_dir": "../index",
+  "models_dir": "../models/hf",
+  "corpus": {
+    "docs": {"files": ["README.md"], "prefixes": ["docs/"], "extensions": [".md"]},
+    "specs": {"prefixes": ["specs/"], "extensions": [".md"]},
+    "code": [{"prefixes": ["src/"], "extensions": [".ts", ".tsx", ".js", ".jsx"], "exclude_contains": ["/__tests__/"]}]
+  },
+  "registry": {"path": "capability-registry.json"},
+  "golden_questions": "../examples/site/evals/golden_questions.json",
+  "thresholds": "../examples/site/evals/thresholds.json",
+  "boost_weights": {"capability": 1.35},
+  "rerank_rrf_weight": 3.0,
+  "embedding": {
+    "default_model": "embeddinggemma-300m",
+    "reranker": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+    "rerank_candidates": 24,
+    "rrf_k": 60
+  }
+}

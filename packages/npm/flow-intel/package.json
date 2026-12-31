@@ -1,0 +1,13 @@
+{
+  "name": "flow-intel",
+  "version": "0.0.1",
+  "description": "FlowIntel (flow-intel variant) placeholder package. Name reservation only.",
+  "main": "index.js",
+  "license": "UNLICENSED",
+  "author": "Kamran Sethi",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kamransethi/flowintel.git"
+  },
+  "files": ["index.js", "README.md"]
+}

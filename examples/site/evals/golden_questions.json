@@ -1,0 +1,26 @@
+[
+  {
+    "id": "website-redesign-goals",
+    "category": "docs",
+    "question": "What are the goals of the Website Redesign?",
+    "expected": ["docs/website-redesign.md"]
+  },
+  {
+    "id": "q1-roadmap-priorities",
+    "category": "docs",
+    "question": "What are the Q1 Roadmap priorities?",
+    "expected": ["docs/q1-roadmap.md"]
+  },
+  {
+    "id": "team-handbook-onboarding",
+    "category": "docs",
+    "question": "How does onboarding work in the Team Handbook?",
+    "expected": ["docs/team-handbook.md"]
+  },
+  {
+    "id": "launch-checklist-pre-launch",
+    "category": "docs",
+    "question": "What is on the pre-launch Launch Checklist?",
+    "expected": ["docs/launch-checklist.md"]
+  }
+]

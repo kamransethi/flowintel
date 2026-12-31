@@ -1,0 +1,46 @@
+[
+  {
+    "id": "doc:website-redesign",
+    "kind": "project",
+    "feature": "Website Redesign",
+    "description": "Goals, audience and information architecture for the public website refresh.",
+    "code_paths": ["README.md"],
+    "spec": "docs/website-redesign.md",
+    "doc_links": ["docs/website-redesign.md"],
+    "screenshots": [],
+    "keywords": ["website", "redesign", "navigation"]
+  },
+  {
+    "id": "doc:q1-roadmap",
+    "kind": "plan",
+    "feature": "Q1 Roadmap",
+    "description": "Q1 priorities, milestones and risks with owners.",
+    "code_paths": ["src/site.ts"],
+    "spec": "docs/q1-roadmap.md",
+    "doc_links": ["docs/q1-roadmap.md"],
+    "screenshots": [],
+    "keywords": ["q1", "roadmap", "milestones"]
+  },
+  {
+    "id": "doc:team-handbook",
+    "kind": "guide",
+    "feature": "Team Handbook",
+    "description": "Working agreements, onboarding steps and communication norms.",
+    "code_paths": ["README.md"],
+    "spec": "docs/team-handbook.md",
+    "doc_links": ["docs/team-handbook.md"],
+    "screenshots": [],
+    "keywords": ["team", "handbook", "onboarding"]
+  },
+  {
+    "id": "doc:launch-checklist",
+    "kind": "runbook",
+    "feature": "Launch Checklist",
+    "description": "Pre-launch, launch day and post-launch checks for a release.",
+    "code_paths": ["src/site.ts"],
+    "spec": "docs/launch-checklist.md",
+    "doc_links": ["docs/launch-checklist.md"],
+    "screenshots": [],
+    "keywords": ["launch", "checklist", "release"]
+  }
+]

@@ -1,0 +1,231 @@
+import hashlib
+import json
+import os
+import shutil
+from dataclasses import replace
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+from flowintel import indexer, query as query_module
+from flowintel.capabilities import build_capabilities, load_registry, verify_capabilities
+from flowintel.chunker import chunk_code, chunk_markdown
+from flowintel.config import load_config
+from flowintel.premade_eval import evaluate_search
+from flowintel.store_sqlite import add_chunks, create_schema, hybrid_search, open_db, rrf_fuse
+
+
+class FakeEmbedder:
+    key = "fake"
+    model_name = "fake"
+    dim = 8
+
+    def embed_passages(self, texts, batch_size=16, progress=False):
+        out = []
+        for t in texts:
+            h = hashlib.sha256(t.encode()).digest()
+            v = np.frombuffer(h[: self.dim], dtype=np.uint8).astype(np.float32) + 0.1
+            out.append(v / np.linalg.norm(v))
+        return np.vstack(out)
+
+    def embed_passages_cached(self, texts, cache_path=None, progress=False):
+        return self.embed_passages(texts, progress=progress)
+
+    def embed_query(self, q):
+        return self.embed_passages([q])[0]
+
+
+class RankedEmbedder(FakeEmbedder):
+    dim = 2
+
+    def embed_passages(self, texts, batch_size=16, progress=False):
+        out = []
+        for t in texts:
+            out.append([1.0, 0.0] if "alpha" in t.lower() else [0.0, 1.0])
+        return np.asarray(out, dtype=np.float32)
+
+    def embed_query(self, q):
+        return np.asarray([1.0, 0.0], dtype=np.float32)
+
+
+class FakeReranker:
+    def score(self, query, texts):
+        return [5.0 if "alpha" not in t.lower() else 0.0 for t in texts]
+
+
+def make_config(tmp_path: Path, **overrides):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("# Demo\n\n## Alpha\n\nAlpha body text long enough.\n", encoding="utf-8")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "beta.md").write_text("# Beta\n\nBeta body text long enough.\n", encoding="utf-8")
+    (repo / "specs" / "001-demo").mkdir(parents=True)
+    (repo / "specs" / "001-demo" / "spec.md").write_text(
+        "# Feature Specification: demo\n\n## Understanding\n\n- **Goal**: Demo feature.\n", encoding="utf-8"
+    )
+    (repo / "src").mkdir()
+    (repo / "src" / "demo.ts").write_text(
+        "export function demo(): string { return 'beta'; }\n", encoding="utf-8"
+    )
+    registry = repo / "registry.json"
+    registry.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "spec:001-demo",
+                    "kind": "feature",
+                    "feature": "demo",
+                    "description": "Demo feature.",
+                    "code_paths": ["src/demo.ts"],
+                    "spec": "specs/001-demo/spec.md",
+                    "doc_links": ["README.md"],
+                    "screenshots": [],
+                    "keywords": ["demo"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    cfg = {
+        "name": "Demo",
+        "repo": str(repo),
+        "branch": "develop",
+        "index_dir": str(tmp_path / "index"),
+        "models_dir": str(tmp_path / "models" / "hf"),
+        "corpus": {
+            "docs": {"files": ["README.md"], "prefixes": ["docs/"], "extensions": [".md"]},
+            "specs": {"prefixes": ["specs/"], "extensions": [".md"]},
+            "code": [{"prefixes": ["src/"], "extensions": [".ts"], "exclude_contains": ["/__tests__/"]}],
+        },
+        "registry": {"path": "registry.json"},
+        "golden_questions": "questions.json",
+        "thresholds": "thresholds.json",
+        "boost_weights": {"capability": 1.35},
+        "stopwords": ["demo"],
+    }
+    cfg.update(overrides)
+    path = tmp_path / "flowintel.json"
+    path.write_text(json.dumps(cfg), encoding="utf-8")
+    return load_config(path), repo, tmp_path / "index"
+
+
+def test_markdown_headings_and_fences():
+    md = (
+        "# Title\n\n## Alpha\n\nAlpha body text long enough.\n\n```md\n# not a heading\n```\n\n"
+        "## Beta\n\nBeta body text long enough."
+    )
+    chunks = chunk_markdown("docs/demo.md", md, "doc")
+    headings = [c["heading"] for c in chunks]
+    assert "Title > Alpha" in headings and "Title > Beta" in headings
+    assert not any("not a heading" in h for h in headings)
+    assert any("# not a heading" in c["content"] for c in chunks)
+
+
+def test_ast_code_chunking_symbols():
+    code = '''export interface Page { index: number }
+export function splitPages(md: string): Page[] {
+  return md.split("\\\\newpage").map((p, index) => ({ index }));
+}
+export class Comments {
+  list(): string[] { return ["a"]; }
+  add(x: string): void { console.log(x); }
+}
+'''
+    chunks = chunk_code("src/demo.ts", code)
+    text = " ".join(c["symbol"] for c in chunks)
+    assert "splitPages" in text
+    assert "Comments" in text
+    assert all(c["source_type"] == "code" for c in chunks)
+
+
+def test_sqlite_hybrid_rrf_and_fts_and_boost():
+    conn = open_db(Path(":memory:"), readonly=False)
+    create_schema(conn, 2)
+    chunks = [
+        {"chunk_id": "c1", "file_key": "a.md", "source_path": "a.md", "source_type": "doc", "title": "Page", "heading": "Page", "symbol": "", "anchor": "a", "spec": None, "content": "page pagination newpage breaks", "content_hash": "1", "capability_id": None},
+        {"chunk_id": "c2", "file_key": "b.md", "source_path": "b.md", "source_type": "capability", "title": "Comments", "heading": "cap", "symbol": "cap", "anchor": "b", "spec": "spec.md", "content": "review comments markdown", "content_hash": "2", "capability_id": "spec:x"},
+        {"chunk_id": "c3", "file_key": "c.ts", "source_path": "c.ts", "source_type": "code", "title": "render", "heading": "", "symbol": "render", "anchor": "L1", "spec": None, "content": "function render() { return 'page'; }", "content_hash": "3", "capability_id": None},
+    ]
+    vecs = np.array([[1.0, 0.0], [0.9, 0.1], [0.0, 1.0]], dtype=np.float32)
+    add_chunks(conn, chunks, vecs)
+    conn.commit()
+    res = hybrid_search(conn, "review comments", np.array([0.9, 0.1], dtype=np.float32), types=["capability", "doc"], limit=2)
+    assert res and res[0]["chunk_id"] == "c2"
+    code = hybrid_search(conn, "page pagination", np.array([1.0, 0.0], dtype=np.float32), types=["code"], limit=2)
+    assert code and code[0]["source_type"] == "code"
+    boosted = rrf_fuse([{"chunk_id": "d", "source_type": "doc"}, {"chunk_id": "c", "source_type": "capability"}], [], boost_weights={"capability": 2.0})
+    assert boosted[0]["chunk_id"] == "c"
+    conn.close()
+
+
+def test_premade_eval_scores_against_golden_paths():
+    qs = [{"id": "a", "category": "cat", "question": "q", "expected": ["src/a.ts"]}]
+    report = evaluate_search("fake", "search", lambda _q: ["src/a.ts", "docs/b.md"], Path("/repo"), questions=qs)
+    assert report["top3_hit_rate"] == 1.0
+    assert report["per_question"][0]["top3"][0]["path"] == "src/a.ts"
+
+
+def test_registry_load_verify_and_capability_chunks(tmp_path):
+    config, repo, _ = make_config(tmp_path)
+    registry = load_registry(config, repo)
+    assert len(registry) == 1
+    assert verify_capabilities(registry, repo) == []
+    caps = build_capabilities(config, repo)
+    assert caps[0]["search_text"].startswith("Feature: demo")
+    (repo / "src" / "demo.ts").unlink()
+    assert "missing path src/demo.ts" in verify_capabilities(registry, repo)[0]
+
+
+def test_incremental_refresh_versions_and_atomic_switch(tmp_path):
+    config, repo, idx = make_config(tmp_path)
+    import subprocess
+
+    subprocess.run(["git", "init", "-q", "-b", "develop"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-qm", "init"],
+        cwd=repo,
+        check=True,
+    )
+    with mock.patch.object(indexer, "get_embedder", return_value=FakeEmbedder()):
+        m1 = indexer.full_build(config, "fake-embedder", trigger="test")
+        assert m1["indexed_develop_sha"]
+        v1 = (idx / "current").resolve()
+        noop = indexer.incremental_refresh(config, trigger="test")
+        assert noop.get("noop") is True
+        (repo / "README.md").write_text("# Demo\n\n## Alpha\n\nChanged incremental marker.\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+        subprocess.run(
+            ["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-qm", "change"],
+            cwd=repo,
+            check=True,
+        )
+        m2 = indexer.incremental_refresh(config, trigger="test")
+        assert "README.md" in m2["changed_files"]
+        assert m2["chunk_count"] <= m1["chunk_count"]
+        v2 = (idx / "current").resolve()
+        assert v2 != v1 and v2.exists() and v1.exists()
+        assert m2["indexed_develop_sha"] != m1["indexed_develop_sha"]
+
+
+def test_rerank_rrf_blend_controls_order(tmp_path):
+    config, repo, idx = make_config(tmp_path)
+    import subprocess
+
+    subprocess.run(["git", "init", "-q", "-b", "develop"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-qm", "init"],
+        cwd=repo,
+        check=True,
+    )
+    with mock.patch.object(indexer, "get_embedder", return_value=RankedEmbedder()):
+        indexer.full_build(config, "fake-embedder", trigger="test")
+    with mock.patch.object(query_module, "get_embedder", return_value=RankedEmbedder()), mock.patch.object(
+        query_module, "get_reranker", return_value=FakeReranker()
+    ):
+        no_blend = query_module.KnowledgeIndex(replace(config, rerank_rrf_weight=0.0))
+        blended = query_module.KnowledgeIndex(replace(config, rerank_rrf_weight=100.0))
+        assert no_blend.search("alpha", target="docs", limit=2)["results"][0]["path"] != "README.md"
+        assert blended.search("alpha", target="docs", limit=2)["results"][0]["path"] == "README.md"

@@ -1,0 +1,13 @@
+{
+  "name": "flowintel",
+  "version": "0.0.1",
+  "description": "FlowIntel placeholder package. Name reservation only; the knowledge index engine is published separately once approved.",
+  "main": "index.js",
+  "license": "UNLICENSED",
+  "author": "Kamran Sethi",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kamransethi/flowintel.git"
+  },
+  "files": ["index.js", "README.md"]
+}
