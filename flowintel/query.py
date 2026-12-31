@@ -16,6 +16,38 @@ TARGETS = {
     "all": None,
 }
 
+DEFAULT_VERDICT_THRESHOLDS = {
+    "found_min_rerank": 0.0,
+    "weak_min_rerank": -5.0,
+}
+
+VERDICT_GUIDANCE = {
+    "found": "Relevant evidence found in the index at this SHA. Cite the returned path, spec and commit before answering.",
+    "weak": "Weak match only: treat this as unconfirmed and verify in code or docs before answering.",
+    "not_found": (
+        "Not found in the index at this SHA. Do not claim the feature exists or is missing from this alone; "
+        "escalate: search the repository/code directly or launch an agent. If found in the repository, that is a "
+        "documentation/registry gap: document it and add a golden question."
+    ),
+}
+
+
+def classify_verdict(
+    best_rerank: float | None,
+    best_rrf: float | None,
+    thresholds: dict[str, float] | None = None,
+) -> str:
+    """Classify retrieval confidence from the best scores using configured thresholds."""
+    t = {**DEFAULT_VERDICT_THRESHOLDS, **(thresholds or {})}
+    if best_rerank is None:
+        # RRF-only results overlap positives and negatives; treat them as unconfirmed.
+        return "weak" if best_rrf is not None else "not_found"
+    if best_rerank >= t["found_min_rerank"]:
+        return "found"
+    if best_rerank >= t["weak_min_rerank"]:
+        return "weak"
+    return "not_found"
+
 
 class KnowledgeIndex:
     def __init__(self, config: ProjectConfig, index_dir: Path | None = None, rerank: bool = True):
@@ -163,10 +195,19 @@ class KnowledgeIndex:
                 c["_score"] = c["_rerank"] + weight * ((c.get("_rrf") or 0.0) / max_rrf)
             candidates = sorted(candidates, key=lambda c: c["_score"], reverse=True)
         results = [self._format_result(c, commit) for c in candidates[:limit]]
+        rerank_scores = [r["rerank_score"] for r in results if r.get("rerank_score") is not None]
+        rrf_scores = [r["rrf_score"] for r in results if r.get("rrf_score") is not None]
+        best_rerank = max(rerank_scores) if rerank_scores else None
+        best_rrf = max(rrf_scores) if rrf_scores else None
+        verdict = classify_verdict(best_rerank, best_rrf, self.config.verdict_thresholds)
         return {
             "query": query,
             "target": target,
             "mode": mode if mode == "dense" else "hybrid+rrf" + ("+rerank" if do_rerank else ""),
+            "verdict": verdict,
+            "best_rerank_score": best_rerank,
+            "best_rrf_score": best_rrf,
+            "guidance": VERDICT_GUIDANCE[verdict],
             "indexed_develop_sha": commit,
             "indexed_branch": meta.get("indexed_branch"),
             "indexed_at": meta.get("indexed_at"),

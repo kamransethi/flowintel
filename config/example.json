@@ -11,6 +11,7 @@
   },
   "registry": {"path": "capability-registry.json"},
   "golden_questions": "../examples/site/evals/golden_questions.json",
+  "negative_questions": "../examples/site/evals/negative_questions.json",
   "thresholds": "../examples/site/evals/thresholds.json",
   "boost_weights": {"capability": 1.35},
   "rerank_rrf_weight": 3.0,

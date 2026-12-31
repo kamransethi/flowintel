@@ -1,0 +1,14 @@
+[
+  {
+    "id": "advertising-budget",
+    "category": "negative",
+    "question": "Which paid advertising campaign budget is planned for the website launch?",
+    "why": "The neutral example docs contain no advertising budget or campaign plan."
+  },
+  {
+    "id": "equity-policy",
+    "category": "negative",
+    "question": "What is the employee stock option and equity policy?",
+    "why": "The neutral example docs contain no equity or stock option policy."
+  }
+]

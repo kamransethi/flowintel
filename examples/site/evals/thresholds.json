@@ -2,5 +2,10 @@
   "overall_top3": 0.75,
   "categories": {
     "docs": 0.75
+  },
+  "verdict": {
+    "found_min_rerank": 0.0,
+    "weak_min_rerank": -5.0,
+    "negatives_not_found": 1.0
   }
 }

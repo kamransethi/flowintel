@@ -21,7 +21,7 @@ Measured results from the extraction report:
 
 | Check | Result |
 | --- | --- |
-| Engine unit tests | 7 passed |
+| Engine unit tests | 9 passed |
 | Private 40-question golden gate | 39/40 top-3 (0.975 overall), gate pass |
 | Search category before/after tuning | 0.500 (2/4) → 1.000 (4/4) |
 | Features category | 15/16 (0.9375); one remaining miss |
@@ -106,7 +106,9 @@ Key fields (see `config/example.json`):
   optional `exclude_contains`).
 - `registry`: `path` to the capability registry JSON and optional
   `required_fields`.
-- `golden_questions`, `thresholds`: evaluation input paths.
+- `golden_questions`, `negative_questions`, `thresholds`: evaluation input
+  paths. Negative questions are absent-feature probes that must return a
+  `not_found` verdict.
 - `boost_weights`: per-source-type RRF multipliers, e.g. `{"capability": 1.35}`.
 - `rerank_rrf_weight`: mix of cross-encoder score with normalized RRF score
   (`rerank + weight * rrf/max_rrf`); `0` uses pure rerank order.
@@ -130,6 +132,15 @@ Tools exposed:
 - `search_docs` — hybrid search over docs, specs and capability entries with
   citations.
 - `search_code` — hybrid search over AST-chunked source code with citations.
+
+Every search response carries `verdict` (`found`, `weak` or `not_found`),
+`best_rerank_score`, `best_rrf_score`, `indexed_develop_sha` and `guidance`.
+Nearest neighbours are still returned for inspection, but callers must follow
+the verdict: cite evidence on `found`, treat `weak` as unconfirmed and verify
+in code/docs, and on `not_found` do not claim the feature exists or is missing
+from the index alone; escalate by searching the repository/code directly or
+launching an agent. If the item is then found in the repository, that is a
+documentation/registry gap: document it and add a golden question.
 
 Each result carries a citation with path, spec (when known), heading/symbol
 anchor and the indexed commit SHA. HTTP mode additionally serves `GET /health`
@@ -157,12 +168,29 @@ and `GET`/`POST /query`. A generic MCP client entry looks like:
 ]
 ```
 
-`thresholds` is a JSON object with `overall_top3` and optional per-category
-minimums:
+`negative_questions` is a JSON list of plausible-but-absent features that must
+return `not_found` (each with `id`, `question` and optional `category`/`why`).
+
+`thresholds` is a JSON object with `overall_top3`, optional per-category
+minimums, and a `verdict` block used by search responses and the gate:
 
 ```json
-{ "overall_top3": 0.75, "categories": { "docs": 0.75 } }
+{
+  "overall_top3": 0.75,
+  "categories": { "docs": 0.75 },
+  "verdict": {
+    "found_min_rerank": 0.0,
+    "weak_min_rerank": -5.0,
+    "negatives_not_found": 1.0
+  }
+}
 ```
+
+Calibrate the verdict thresholds from your own corpus: measure the best
+rerank and RRF distributions of golden positives and verified-absent negative
+probes, then put the chosen cutoffs here rather than guessing. The verdict is
+gated on the rerank score; when reranking is disabled, results are reported as
+`weak` because RRF alone is not a calibrated confidence signal.
 
 Run the gate:
 
@@ -170,9 +198,10 @@ Run the gate:
 flowintel --config config/example.json eval-gate --report reports/gate.json
 ```
 
-`eval-gate` scores each question at top-3 by expected path, enforces the
-thresholds, writes the per-question report, and exits non-zero on a failed
-threshold. Other helpers:
+`eval-gate` scores each positive question at top-3 by expected path, checks
+each negative question expects a `not_found` verdict, enforces both directions
+of the thresholds, writes the per-question report, and exits non-zero on a
+failed threshold. Other helpers:
 
 - `benchmark-models` — compare configured embedding models on the same corpus
   and golden questions.

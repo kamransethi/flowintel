@@ -20,6 +20,12 @@ def load_questions(config: ProjectConfig) -> list[dict]:
     return json.loads(Path(config.golden_questions).read_text(encoding="utf-8"))
 
 
+def load_negative_questions(config: ProjectConfig) -> list[dict]:
+    if config.negative_questions is None or not Path(config.negative_questions).exists():
+        return []
+    return json.loads(Path(config.negative_questions).read_text(encoding="utf-8"))
+
+
 def path_hit(source_path: str, expected: list[str]) -> bool:
     for exp in expected:
         exp = exp.rstrip("/")
@@ -186,6 +192,32 @@ def evaluate_index(index, questions: list[dict] | None = None, top_k: int = 3, t
     }
 
 
+def evaluate_negatives(index, questions: list[dict] | None = None, top_k: int = 3, target: str = "all") -> dict:
+    questions = questions if questions is not None else load_negative_questions(index.config)
+    if not questions:
+        return {"questions": 0, "not_found_rate": None, "per_question": []}
+    per_q = []
+    for q in questions:
+        res = index.search(q["question"], target=target, limit=top_k, rerank=True)
+        per_q.append(
+            {
+                "id": q["id"],
+                "category": q.get("category", "negative"),
+                "question": q["question"],
+                "verdict": res["verdict"],
+                "not_found": res["verdict"] == "not_found",
+                "best_rerank_score": res["best_rerank_score"],
+                "best_rrf_score": res["best_rrf_score"],
+                "top": [
+                    {"path": r["path"], "score": r.get("score"), "rerank_score": r.get("rerank_score")}
+                    for r in res["results"]
+                ],
+            }
+        )
+    rate = round(sum(1 for r in per_q if r["not_found"]) / len(per_q), 4)
+    return {"questions": len(per_q), "not_found_rate": rate, "per_question": per_q}
+
+
 def run_gate(index, report_path: Path | None = None) -> tuple[bool, dict]:
     config = index.config
     questions = load_questions(config)
@@ -201,6 +233,15 @@ def run_gate(index, report_path: Path | None = None) -> tuple[bool, dict]:
         got = res["categories"].get(cat, {}).get("top3_hit_rate", 0.0)
         if got < float(cat_min):
             failures.append(f"{cat} {got} < {cat_min}")
+    neg_thresholds = thresholds.get("verdict", {})
+    neg_res = evaluate_negatives(index)
+    if neg_res["questions"]:
+        neg_min = float(neg_thresholds.get("negatives_not_found", 1.0))
+        if neg_res["not_found_rate"] < neg_min:
+            failures.append(f"negatives not_found {neg_res['not_found_rate']} < {neg_min}")
+    res["negative_questions"] = neg_res["questions"]
+    res["negatives_not_found_rate"] = neg_res["not_found_rate"]
+    res["negatives"] = neg_res["per_question"]
     res["thresholds"] = thresholds
     res["gate_pass"] = not failures
     res["gate_failures"] = failures

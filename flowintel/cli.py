@@ -125,7 +125,12 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "json", False):
             _print_json(res)
         else:
-            print(f"indexed_develop_sha: {res['indexed_develop_sha']}  version: {res['index_version']}  model: {res['model']}")
+            print(
+                f"verdict: {res['verdict']}  best_rerank: {res['best_rerank_score']}  "
+                f"best_rrf: {res['best_rrf_score']}  indexed_develop_sha: {res['indexed_develop_sha']}  "
+                f"version: {res['index_version']}  model: {res['model']}"
+            )
+            print(res["guidance"])
             for i, r in enumerate(res["results"], 1):
                 print(f"{i}. [{r['source_type']}] {r.get('title') or r['path']}  ({r['score']:.3f})")
                 if r.get("feature") and r.get("feature") != r.get("title"):

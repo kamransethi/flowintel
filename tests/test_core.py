@@ -13,6 +13,7 @@ from flowintel.capabilities import build_capabilities, load_registry, verify_cap
 from flowintel.chunker import chunk_code, chunk_markdown
 from flowintel.config import load_config
 from flowintel.premade_eval import evaluate_search
+from flowintel.query import VERDICT_GUIDANCE, classify_verdict
 from flowintel.store_sqlite import add_chunks, create_schema, hybrid_search, open_db, rrf_fuse
 
 
@@ -229,3 +230,74 @@ def test_rerank_rrf_blend_controls_order(tmp_path):
         blended = query_module.KnowledgeIndex(replace(config, rerank_rrf_weight=100.0))
         assert no_blend.search("alpha", target="docs", limit=2)["results"][0]["path"] != "README.md"
         assert blended.search("alpha", target="docs", limit=2)["results"][0]["path"] == "README.md"
+
+
+class KeywordReranker:
+    def score(self, query, texts):
+        words = [w for w in query.lower().split() if len(w) > 3]
+        return [5.0 if any(w in t.lower() for w in words) else -6.0 for t in texts]
+
+
+def test_verdict_classification_thresholds():
+    thresholds = {"found_min_rerank": 1.0, "weak_min_rerank": -3.0}
+    assert classify_verdict(1.0, 0.02, thresholds) == "found"
+    assert classify_verdict(0.99, 0.02, thresholds) == "weak"
+    assert classify_verdict(-3.0, 0.02, thresholds) == "weak"
+    assert classify_verdict(-3.01, 0.02, thresholds) == "not_found"
+    assert classify_verdict(None, 0.04, thresholds) == "weak"
+    assert classify_verdict(None, None, thresholds) == "not_found"
+    assert "escalate" in VERDICT_GUIDANCE["not_found"]
+    assert "unconfirmed" in VERDICT_GUIDANCE["weak"]
+
+
+def test_search_response_verdict_and_gate_both_directions(tmp_path):
+    import subprocess
+
+    config, repo, idx = make_config(tmp_path, negative_questions="negative_questions.json")
+    (tmp_path / "questions.json").write_text(
+        json.dumps([{"id": "pos-beta", "category": "docs", "question": "Where is beta?", "expected": ["docs/beta.md"]}]),
+        encoding="utf-8",
+    )
+    (tmp_path / "negative_questions.json").write_text(
+        json.dumps([{"id": "neg-gamma", "category": "negative", "question": "Where is gamma?"}]),
+        encoding="utf-8",
+    )
+    (tmp_path / "thresholds.json").write_text(
+        json.dumps(
+            {
+                "overall_top3": 1.0,
+                "categories": {"docs": 1.0},
+                "verdict": {"found_min_rerank": 1.0, "weak_min_rerank": -3.0, "negatives_not_found": 1.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = load_config(tmp_path / "flowintel.json")
+    subprocess.run(["git", "init", "-q", "-b", "develop"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-qm", "init"],
+        cwd=repo,
+        check=True,
+    )
+    with mock.patch.object(indexer, "get_embedder", return_value=FakeEmbedder()):
+        indexer.full_build(config, "fake-embedder", trigger="test")
+    with mock.patch.object(query_module, "get_embedder", return_value=FakeEmbedder()), mock.patch.object(
+        query_module, "get_reranker", return_value=KeywordReranker()
+    ):
+        ki = query_module.KnowledgeIndex(config)
+        found = ki.search("beta", target="docs", limit=3)
+        assert found["verdict"] == "found"
+        assert found["best_rerank_score"] >= 1.0 and found["best_rrf_score"] is not None
+        assert found["indexed_develop_sha"] and "cite" in found["guidance"].lower()
+        missing = ki.search("gamma", target="docs", limit=3)
+        assert missing["verdict"] == "not_found"
+        assert missing["best_rerank_score"] <= -3.0
+        assert "escalate" in missing["guidance"]
+        from flowintel.eval import run_gate
+
+        ok, report = run_gate(ki)
+        assert ok, report["gate_failures"]
+        assert report["top3_hit_rate"] == 1.0
+        assert report["negatives_not_found_rate"] == 1.0
+        assert report["negatives"][0]["verdict"] == "not_found"

@@ -49,7 +49,9 @@ class ProjectConfig:
     registry_path: Path | None = None
     registry_required_fields: tuple[str, ...] = DEFAULT_REQUIRED_FIELDS
     golden_questions: Path | None = None
+    negative_questions: Path | None = None
     thresholds: Path | None = None
+    verdict_thresholds: dict[str, float] = field(default_factory=dict)
     bench_dir: Path | None = None
     boost_weights: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_BOOST_WEIGHTS))
     stopwords: tuple[str, ...] = ()
@@ -122,7 +124,14 @@ def load_config(
         raise ValueError(f"default model {default_model!r} not in embedding.models {sorted(models)}")
 
     golden = resolve(raw.get("golden_questions"))
+    negative = resolve(raw.get("negative_questions"))
     thresholds = resolve(raw.get("thresholds"))
+    verdict_thresholds = {}
+    if thresholds and thresholds.exists():
+        verdict_thresholds = {
+            str(k): float(v) for k, v in (json.loads(thresholds.read_text(encoding="utf-8")).get("verdict") or {}).items()
+            if isinstance(v, (int, float))
+        }
     bench_dir = resolve(raw.get("bench_dir"), "models/bench")
     boost_weights = {
         str(k): float(v) for k, v in (raw.get("boost_weights") or DEFAULT_BOOST_WEIGHTS).items()
@@ -142,7 +151,9 @@ def load_config(
         registry_path=registry_path,
         registry_required_fields=required,
         golden_questions=golden,
+        negative_questions=negative,
         thresholds=thresholds,
+        verdict_thresholds=verdict_thresholds,
         bench_dir=bench_dir,
         boost_weights=boost_weights,
         stopwords=tuple(str(w).lower() for w in (raw.get("stopwords") or [])),
