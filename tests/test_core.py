@@ -12,8 +12,9 @@ from flowintel import indexer, query as query_module
 from flowintel.capabilities import build_capabilities, load_registry, verify_capabilities
 from flowintel.chunker import chunk_code, chunk_markdown
 from flowintel.config import load_config
+from flowintel.eval import evaluate_crag
 from flowintel.premade_eval import evaluate_search
-from flowintel.query import VERDICT_GUIDANCE, classify_verdict
+from flowintel.query import VERDICT_GUIDANCE, classify_verdict, grade_chunk, rewrite_query
 from flowintel.store_sqlite import add_chunks, create_schema, hybrid_search, open_db, rrf_fuse
 
 
@@ -301,3 +302,116 @@ def test_search_response_verdict_and_gate_both_directions(tmp_path):
         assert report["top3_hit_rate"] == 1.0
         assert report["negatives_not_found_rate"] == 1.0
         assert report["negatives"][0]["verdict"] == "not_found"
+
+
+class RewriteAwareReranker:
+    def score(self, query, texts):
+        q = query.lower()
+        if "beta" not in q:
+            return [-6.0 for _ in texts]
+        has_scaffold = any(w in q.split() for w in ("how", "do", "does", "i"))
+        score = 0.0 if has_scaffold else 5.0
+        return [score if "beta" in t.lower() else -6.0 for t in texts]
+
+
+def test_rewrite_query_and_grade_chunk_thresholds():
+    assert rewrite_query("How do I search workspace images into a note?") == "search workspace images note"
+    assert rewrite_query("How do I do it?") == "How do I do it?"
+    thresholds = {"found_min_rerank": 1.0, "weak_min_rerank": -3.0}
+    assert grade_chunk(1.0, thresholds) == "relevant"
+    assert grade_chunk(0.99, thresholds) == "ambiguous"
+    assert grade_chunk(-3.0, thresholds) == "ambiguous"
+    assert grade_chunk(-3.01, thresholds) == "irrelevant"
+    assert grade_chunk(None, thresholds) == "ambiguous"
+
+
+def test_crag_one_rewrite_retry_on_weak_and_no_retry_elsewhere(tmp_path):
+    import subprocess
+
+    config, repo, idx = make_config(tmp_path)
+    (tmp_path / "questions.json").write_text(
+        json.dumps([{"id": "pos-beta", "category": "docs", "question": "find beta", "expected": ["docs/beta.md"]}]),
+        encoding="utf-8",
+    )
+    (tmp_path / "thresholds.json").write_text(
+        json.dumps({"overall_top3": 1.0, "categories": {"docs": 1.0},
+                    "verdict": {"found_min_rerank": 1.0, "weak_min_rerank": -3.0, "negatives_not_found": 1.0}}),
+        encoding="utf-8",
+    )
+    config = load_config(tmp_path / "flowintel.json")
+    subprocess.run(["git", "init", "-q", "-b", "develop"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-qm", "init"],
+        cwd=repo,
+        check=True,
+    )
+    with mock.patch.object(indexer, "get_embedder", return_value=FakeEmbedder()):
+        indexer.full_build(config, "fake-embedder", trigger="test")
+    calls = []
+
+    def rewriter(q):
+        calls.append(q)
+        return rewrite_query(q)
+
+    with mock.patch.object(query_module, "get_embedder", return_value=FakeEmbedder()), mock.patch.object(
+        query_module, "get_reranker", return_value=RewriteAwareReranker()
+    ):
+        ki = query_module.KnowledgeIndex(config)
+        weak = ki.search("How do I find beta?", target="docs", limit=3, rewriter=rewriter)
+        assert weak["verdict"] == "found" and weak["action"] == "answer"
+        assert weak["crag"]["initial_verdict"] == "weak" and weak["crag"]["retried"] is True
+        assert weak["crag"]["rewritten_query"] == "find beta"
+        assert weak["crag"]["retry_verdict"] == "found"
+        assert weak["results"][0]["grade"] == "relevant"
+        assert len(calls) == 1
+        calls.clear()
+        found = ki.search("beta", target="docs", limit=3, rewriter=rewriter)
+        assert found["verdict"] == "found" and found["crag"]["retried"] is False and calls == []
+        missing = ki.search("gamma zeta", target="docs", limit=3, rewriter=rewriter)
+        assert missing["verdict"] == "not_found" and missing["action"] == "abstain"
+        assert missing["crag"]["retried"] is False and calls == []
+        no_crag = ki.search("How do I find beta?", target="docs", limit=3, crag=False, rewriter=rewriter)
+        assert no_crag["verdict"] == "weak" and no_crag["crag"]["retried"] is False and calls == []
+
+
+def test_evaluate_crag_confusion_matrix_both_directions(tmp_path):
+    import subprocess
+
+    config, repo, idx = make_config(tmp_path, negative_questions="negative_questions.json")
+    (tmp_path / "questions.json").write_text(
+        json.dumps([{"id": "pos-beta", "category": "docs", "question": "beta", "expected": ["docs/beta.md"]}]),
+        encoding="utf-8",
+    )
+    (tmp_path / "negative_questions.json").write_text(
+        json.dumps([{"id": "neg-gamma", "category": "negative", "question": "gamma"}]),
+        encoding="utf-8",
+    )
+    (tmp_path / "thresholds.json").write_text(
+        json.dumps({"overall_top3": 1.0, "categories": {"docs": 1.0},
+                    "verdict": {"found_min_rerank": 1.0, "weak_min_rerank": -3.0, "negatives_not_found": 1.0}}),
+        encoding="utf-8",
+    )
+    config = load_config(tmp_path / "flowintel.json")
+    subprocess.run(["git", "init", "-q", "-b", "develop"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-qm", "init"],
+        cwd=repo,
+        check=True,
+    )
+    with mock.patch.object(indexer, "get_embedder", return_value=FakeEmbedder()):
+        indexer.full_build(config, "fake-embedder", trigger="test")
+    with mock.patch.object(query_module, "get_embedder", return_value=FakeEmbedder()), mock.patch.object(
+        query_module, "get_reranker", return_value=KeywordReranker()
+    ):
+        ki = query_module.KnowledgeIndex(config)
+        crag = evaluate_crag(ki)
+        assert crag["confusion"] == {
+            "correct_answers": 1,
+            "false_abstentions": 0,
+            "correct_abstentions": 1,
+            "false_answers": 0,
+        }
+        assert crag["latency_ms"]["n"] == 2
+        assert crag["positives_top3_hit"] == 1

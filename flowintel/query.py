@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
+import time
 from pathlib import Path
+from typing import Callable
 
 from .config import ProjectConfig
 from .models import get_embedder, get_reranker
@@ -22,14 +25,29 @@ DEFAULT_VERDICT_THRESHOLDS = {
 }
 
 VERDICT_GUIDANCE = {
-    "found": "Relevant evidence found in the index at this SHA. Cite the returned path, spec and commit before answering.",
-    "weak": "Weak match only: treat this as unconfirmed and verify in code or docs before answering.",
+    "found": (
+        "Relevant evidence found in the index at this SHA. Answer only from results with grade=relevant and "
+        "cite the returned path, spec and commit before answering."
+    ),
+    "weak": (
+        "Weak match only after one query-rewrite retry: do not assert an answer. Treat as unconfirmed and "
+        "verify in code or docs before answering."
+    ),
     "not_found": (
-        "Not found in the index at this SHA. Do not claim the feature exists or is missing from this alone; "
-        "escalate: search the repository/code directly or launch an agent. If found in the repository, that is a "
-        "documentation/registry gap: document it and add a golden question."
+        "Not found in the index at this SHA. Abstain from answering: do not claim the feature exists or is missing "
+        "from this alone; escalate: search the repository/code directly or launch an agent. If found in the "
+        "repository, that is a documentation/registry gap: document it and add a golden question."
     ),
 }
+
+ACTION_BY_VERDICT = {"found": "answer", "weak": "verify", "not_found": "abstain"}
+
+REWRITE_STOPWORDS = frozenset(
+    """a an the and or but if then else of in on at to for from by with without into onto over under about as
+    is are was were be been being am do does did doing have has had having can could should would will shall
+    may might must i me my we our you your it its this that these those there here what which who whom whose
+    when where why how between them difference differ work""".split()
+)
 
 
 def classify_verdict(
@@ -47,6 +65,26 @@ def classify_verdict(
     if best_rerank >= t["weak_min_rerank"]:
         return "weak"
     return "not_found"
+
+
+def rewrite_query(query: str) -> str:
+    """Deterministic CRAG rewrite: drop question/filler stopwords and keep content tokens."""
+    tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9_.\-/]*", query)
+    kept = [t for t in tokens if t.lower() not in REWRITE_STOPWORDS]
+    rewritten = " ".join(kept).strip()
+    return rewritten if rewritten and rewritten.lower() != query.strip().lower() else query.strip()
+
+
+def grade_chunk(rerank_score: float | None, thresholds: dict[str, float] | None = None) -> str:
+    """Grade one retrieved chunk from its cross-encoder score."""
+    t = {**DEFAULT_VERDICT_THRESHOLDS, **(thresholds or {})}
+    if rerank_score is None:
+        return "ambiguous"
+    if rerank_score >= t["found_min_rerank"]:
+        return "relevant"
+    if rerank_score >= t["weak_min_rerank"]:
+        return "ambiguous"
+    return "irrelevant"
 
 
 class KnowledgeIndex:
@@ -152,14 +190,14 @@ class KnowledgeIndex:
             out["citation"]["spec"] = cap.get("spec", spec)
         return out
 
-    def search(
+    def _search_once(
         self,
         query: str,
-        target: str = "docs",
-        limit: int = 5,
-        mode: str = "hybrid",
-        rerank: bool | None = None,
-        candidate_limit: int | None = None,
+        target: str,
+        limit: int,
+        mode: str,
+        do_rerank: bool,
+        candidate_limit: int | None,
     ) -> dict:
         self._ensure_fresh()
         if target not in TARGETS:
@@ -181,7 +219,6 @@ class KnowledgeIndex:
                 rrf_k=self.config.rrf_k,
                 stopwords=self.config.stopwords,
             )
-        do_rerank = self.rerank_enabled if rerank is None else rerank
         meta = self._meta
         commit = meta["indexed_develop_sha"]
         if do_rerank and candidates:
@@ -195,11 +232,14 @@ class KnowledgeIndex:
                 c["_score"] = c["_rerank"] + weight * ((c.get("_rrf") or 0.0) / max_rrf)
             candidates = sorted(candidates, key=lambda c: c["_score"], reverse=True)
         results = [self._format_result(c, commit) for c in candidates[:limit]]
+        thresholds = self.config.verdict_thresholds
+        for r in results:
+            r["grade"] = grade_chunk(r.get("rerank_score"), thresholds)
         rerank_scores = [r["rerank_score"] for r in results if r.get("rerank_score") is not None]
         rrf_scores = [r["rrf_score"] for r in results if r.get("rrf_score") is not None]
         best_rerank = max(rerank_scores) if rerank_scores else None
         best_rrf = max(rrf_scores) if rrf_scores else None
-        verdict = classify_verdict(best_rerank, best_rrf, self.config.verdict_thresholds)
+        verdict = classify_verdict(best_rerank, best_rrf, thresholds)
         return {
             "query": query,
             "target": target,
@@ -220,6 +260,50 @@ class KnowledgeIndex:
             },
             "results": results,
         }
+
+    def search(
+        self,
+        query: str,
+        target: str = "docs",
+        limit: int = 5,
+        mode: str = "hybrid",
+        rerank: bool | None = None,
+        candidate_limit: int | None = None,
+        crag: bool = True,
+        rewriter: Callable[[str], str] | None = None,
+    ) -> dict:
+        """Hybrid search with CRAG grading and one rewrite retry on a weak verdict."""
+        started = time.perf_counter()
+        do_rerank = self.rerank_enabled if rerank is None else rerank
+        first = self._search_once(query, target, limit, mode, do_rerank, candidate_limit)
+        chosen = first
+        rewritten = None
+        retried = False
+        retry = None
+        if crag and do_rerank and first["verdict"] == "weak":
+            candidate_query = (rewriter or rewrite_query)(query)
+            if candidate_query and candidate_query.strip().lower() != query.strip().lower():
+                rewritten = candidate_query
+                retried = True
+                retry = self._search_once(candidate_query, target, limit, mode, do_rerank, candidate_limit)
+                if retry["verdict"] == "found":
+                    chosen = retry
+        out = dict(chosen)
+        out["query"] = query
+        out["action"] = ACTION_BY_VERDICT[out["verdict"]]
+        out["crag"] = {
+            "enabled": bool(crag),
+            "grading": "cross_encoder_rerank" if do_rerank else "none",
+            "initial_verdict": first["verdict"],
+            "initial_best_rerank_score": first["best_rerank_score"],
+            "rewritten_query": rewritten,
+            "retried": retried,
+            "retry_verdict": retry["verdict"] if retry else None,
+            "retry_best_rerank_score": retry["best_rerank_score"] if retry else None,
+            "relevant_results": sum(1 for r in out["results"] if r.get("grade") == "relevant"),
+        }
+        out["latency_ms"] = round((time.perf_counter() - started) * 1000, 1)
+        return out
 
     def search_capabilities(self, query: str, limit: int = 5) -> dict:
         return self.search(query, target="capabilities", limit=limit)

@@ -22,14 +22,17 @@ def build_server(config: ProjectConfig, index_dir: Path | None = None):
     name = config.name
     instructions = (
         f"Read-only FlowIntel knowledge index for {name}. Before saying a {name} feature is missing, call "
-        "search_capabilities and check the capability registry. Every response carries a verdict, best "
-        "rerank/rrf scores, the indexed commit SHA and guidance; every result carries a citation with "
-        "path, spec and the indexed commit SHA. Escalation protocol: verdict=found means cite the "
-        "returned path/spec/commit before answering. verdict=weak means treat the answer as unconfirmed "
-        "and verify in code or docs before answering. verdict=not_found means the item is not in the "
-        "index at this SHA: do not claim the feature exists or is missing from this alone; escalate by "
-        "searching the repository/code directly or launching an agent. If it is found in the repository, "
-        "that is a documentation/registry gap: document it and add a golden question."
+        "search_capabilities and check the capability registry. Every search runs a CRAG-style loop: "
+        "retrieve (hybrid dense+BM25 RRF + cross-encoder rerank), grade each top chunk from its rerank "
+        "score (relevant/ambiguous/irrelevant), and on verdict=weak rewrite the query once and re-retrieve. "
+        "Every response carries verdict, action, best rerank/rrf scores, the indexed commit SHA, guidance "
+        "and crag metadata; every result carries grade and a citation with path, spec and the indexed "
+        "commit SHA. Protocol: verdict=found means answer only from grade=relevant results and cite their "
+        "path/spec/commit. verdict=weak means do not assert an answer; treat as unconfirmed and verify in "
+        "code or docs. verdict=not_found means abstain: the item is not in the index at this SHA, so do "
+        "not claim the feature exists or is missing from this alone; escalate by searching the "
+        "repository/code directly or launching an agent. If it is found in the repository, that is a "
+        "documentation/registry gap: document it and add a golden question."
     )
     server = MCPServer("flowintel", instructions=instructions)
 
@@ -38,7 +41,7 @@ def build_server(config: ProjectConfig, index_dir: Path | None = None):
         description=(
             f"Search the {name} capability registry (features and tools: description, code paths, "
             "spec, doc link, screenshots). Check this before claiming a feature is missing. Returns a "
-            "found/weak/not_found verdict with guidance and best scores."
+            "found/weak/not_found verdict, chunk grades, CRAG rewrite-retry metadata, guidance and best scores."
         ),
         annotations=read_only,
     )
@@ -49,8 +52,8 @@ def build_server(config: ProjectConfig, index_dir: Path | None = None):
         name="search_docs",
         description=(
             f"Search {name} docs, specs and capability registry using hybrid dense+BM25 RRF and "
-            "cross-encoder rerank. Returns a found/weak/not_found verdict with guidance, snippets and "
-            "path/spec/commit citations."
+            "cross-encoder rerank. Returns a found/weak/not_found verdict, chunk grades, CRAG "
+            "rewrite-retry metadata, guidance, snippets and path/spec/commit citations."
         ),
         annotations=read_only,
     )
@@ -61,8 +64,8 @@ def build_server(config: ProjectConfig, index_dir: Path | None = None):
         name="search_code",
         description=(
             f"Search AST-chunked {name} source code using hybrid dense+BM25 RRF and cross-encoder "
-            "rerank. Returns a found/weak/not_found verdict with guidance, symbol/path snippets and "
-            "path/commit citations."
+            "rerank. Returns a found/weak/not_found verdict, chunk grades, CRAG rewrite-retry metadata, "
+            "guidance, symbol/path snippets and path/commit citations."
         ),
         annotations=read_only,
     )

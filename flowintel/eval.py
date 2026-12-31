@@ -148,12 +148,15 @@ def benchmark_models(
     return report
 
 
-def evaluate_index(index, questions: list[dict] | None = None, top_k: int = 3, target: str = "all") -> dict:
+def evaluate_index(
+    index, questions: list[dict] | None = None, top_k: int = 3, target: str = "all", crag: bool = False
+) -> dict:
+    """Score top-k path retrieval; crag=False by default so ranking regressions stay visible."""
     questions = questions if questions is not None else load_questions(index.config)
     per_q = []
     t0 = time.time()
     for q in questions:
-        res = index.search(q["question"], target=target, limit=top_k, rerank=True)
+        res = index.search(q["question"], target=target, limit=top_k, rerank=True, crag=crag)
         hits = []
         hit = False
         for r in res["results"]:
@@ -192,13 +195,15 @@ def evaluate_index(index, questions: list[dict] | None = None, top_k: int = 3, t
     }
 
 
-def evaluate_negatives(index, questions: list[dict] | None = None, top_k: int = 3, target: str = "all") -> dict:
+def evaluate_negatives(
+    index, questions: list[dict] | None = None, top_k: int = 3, target: str = "all", crag: bool = True
+) -> dict:
     questions = questions if questions is not None else load_negative_questions(index.config)
     if not questions:
         return {"questions": 0, "not_found_rate": None, "per_question": []}
     per_q = []
     for q in questions:
-        res = index.search(q["question"], target=target, limit=top_k, rerank=True)
+        res = index.search(q["question"], target=target, limit=top_k, rerank=True, crag=crag)
         per_q.append(
             {
                 "id": q["id"],
@@ -216,6 +221,115 @@ def evaluate_negatives(index, questions: list[dict] | None = None, top_k: int = 
         )
     rate = round(sum(1 for r in per_q if r["not_found"]) / len(per_q), 4)
     return {"questions": len(per_q), "not_found_rate": rate, "per_question": per_q}
+
+
+def _latency_summary(values: list[float]) -> dict:
+    if not values:
+        return {"n": 0}
+    ordered = sorted(values)
+    p95 = ordered[min(len(ordered) - 1, int(round(0.95 * (len(ordered) - 1))))]
+    return {
+        "n": len(values),
+        "mean_ms": round(sum(values) / len(values), 1),
+        "p50_ms": round(ordered[len(ordered) // 2], 1),
+        "p95_ms": round(p95, 1),
+        "max_ms": round(ordered[-1], 1),
+    }
+
+
+def evaluate_crag(
+    index,
+    questions: list[dict] | None = None,
+    negatives: list[dict] | None = None,
+    top_k: int = 3,
+    target: str = "all",
+) -> dict:
+    """Measure answer/abstain decisions in both directions on positives and absent probes."""
+    questions = questions if questions is not None else load_questions(index.config)
+    negatives = negatives if negatives is not None else load_negative_questions(index.config)
+    positives_out = []
+    for q in questions:
+        res = index.search(q["question"], target=target, limit=top_k, rerank=True, crag=True)
+        hit = any(path_hit(r["path"], q["expected"]) for r in res["results"])
+        relevant_hit = any(
+            path_hit(r["path"], q["expected"]) for r in res["results"] if r.get("grade") == "relevant"
+        )
+        positives_out.append(
+            {
+                "id": q["id"],
+                "category": q["category"],
+                "question": q["question"],
+                "verdict": res["verdict"],
+                "answered": res["verdict"] == "found",
+                "action": res["action"],
+                "best_rerank_score": res["best_rerank_score"],
+                "top3_hit": hit,
+                "relevant_evidence_hit": relevant_hit,
+                "crag": res["crag"],
+                "latency_ms": res["latency_ms"],
+                "top": [
+                    {"path": r["path"], "grade": r.get("grade"), "rerank_score": r.get("rerank_score")}
+                    for r in res["results"]
+                ],
+            }
+        )
+    negatives_out = []
+    for q in negatives:
+        res = index.search(q["question"], target=target, limit=top_k, rerank=True, crag=True)
+        negatives_out.append(
+            {
+                "id": q["id"],
+                "question": q["question"],
+                "verdict": res["verdict"],
+                "answered": res["verdict"] == "found",
+                "action": res["action"],
+                "best_rerank_score": res["best_rerank_score"],
+                "crag": res["crag"],
+                "latency_ms": res["latency_ms"],
+                "top": [
+                    {"path": r["path"], "grade": r.get("grade"), "rerank_score": r.get("rerank_score")}
+                    for r in res["results"]
+                ],
+            }
+        )
+    correct_answers = sum(1 for r in positives_out if r["answered"])
+    false_abstentions = len(positives_out) - correct_answers
+    false_answers = sum(1 for r in negatives_out if r["answered"])
+    correct_abstentions = len(negatives_out) - false_answers
+    retried = [r for r in positives_out if r["crag"]["retried"]]
+    latencies = [r["latency_ms"] for r in positives_out + negatives_out]
+    return {
+        "indexed_develop_sha": index.meta().get("indexed_develop_sha"),
+        "index_version": index.meta().get("version"),
+        "target": target,
+        "top_k": top_k,
+        "confusion": {
+            "correct_answers": correct_answers,
+            "false_abstentions": false_abstentions,
+            "correct_abstentions": correct_abstentions,
+            "false_answers": false_answers,
+        },
+        "positives": len(positives_out),
+        "negatives": len(negatives_out),
+        "first_pass_verdicts": {
+            "positives": {
+                v: sum(1 for r in positives_out if r["crag"]["initial_verdict"] == v)
+                for v in ("found", "weak", "not_found")
+            },
+            "negatives": {
+                v: sum(1 for r in negatives_out if r["crag"]["initial_verdict"] == v)
+                for v in ("found", "weak", "not_found")
+            },
+        },
+        "retried_positives": len(retried),
+        "recovered_positives": sum(1 for r in retried if r["answered"]),
+        "positives_top3_hit": sum(1 for r in positives_out if r["top3_hit"]),
+        "positives_relevant_evidence_hit": sum(1 for r in positives_out if r["relevant_evidence_hit"]),
+        "latency_ms": _latency_summary(latencies),
+        "retry_latency_ms": _latency_summary([r["latency_ms"] for r in retried]),
+        "per_positive": positives_out,
+        "per_negative": negatives_out,
+    }
 
 
 def run_gate(index, report_path: Path | None = None) -> tuple[bool, dict]:
@@ -242,6 +356,14 @@ def run_gate(index, report_path: Path | None = None) -> tuple[bool, dict]:
     res["negative_questions"] = neg_res["questions"]
     res["negatives_not_found_rate"] = neg_res["not_found_rate"]
     res["negatives"] = neg_res["per_question"]
+    if questions:
+        crag_res = evaluate_crag(index, questions, load_negative_questions(config), top_k=3)
+        res["confusion"] = crag_res["confusion"]
+        res["crag_first_pass_verdicts"] = crag_res["first_pass_verdicts"]
+        res["crag_retried_positives"] = crag_res["retried_positives"]
+        res["crag_recovered_positives"] = crag_res["recovered_positives"]
+        res["crag_latency_ms"] = crag_res["latency_ms"]
+        res["crag_retry_latency_ms"] = crag_res["retry_latency_ms"]
     res["thresholds"] = thresholds
     res["gate_pass"] = not failures
     res["gate_failures"] = failures

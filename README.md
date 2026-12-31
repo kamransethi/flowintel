@@ -21,7 +21,7 @@ Measured results from the extraction report:
 
 | Check | Result |
 | --- | --- |
-| Engine unit tests | 9 passed |
+| Engine unit tests | 12 passed |
 | Private 40-question golden gate | 39/40 top-3 (0.975 overall), gate pass |
 | Search category before/after tuning | 0.500 (2/4) → 1.000 (4/4) |
 | Features category | 15/16 (0.9375); one remaining miss |
@@ -134,13 +134,34 @@ Tools exposed:
 - `search_code` — hybrid search over AST-chunked source code with citations.
 
 Every search response carries `verdict` (`found`, `weak` or `not_found`),
-`best_rerank_score`, `best_rrf_score`, `indexed_develop_sha` and `guidance`.
-Nearest neighbours are still returned for inspection, but callers must follow
-the verdict: cite evidence on `found`, treat `weak` as unconfirmed and verify
-in code/docs, and on `not_found` do not claim the feature exists or is missing
-from the index alone; escalate by searching the repository/code directly or
-launching an agent. If the item is then found in the repository, that is a
-documentation/registry gap: document it and add a golden question.
+`action` (`answer`, `verify` or `abstain`), `best_rerank_score`,
+`best_rrf_score`, `indexed_develop_sha`, `latency_ms`, `crag` metadata and
+`guidance`. Search runs a CRAG-style (Corrective RAG) loop in the engine:
+
+1. **Retrieve and grade** — hybrid dense + BM25/RRF retrieval and cross-encoder
+   rerank; each returned chunk gets `grade` = `relevant`, `ambiguous` or
+   `irrelevant` from its rerank score against the calibrated thresholds.
+2. **Answer only from relevant chunks** — `verdict=found` (`action=answer`):
+   cite the returned path/spec/commit and do not add claims outside
+   `grade=relevant` results.
+3. **One rewrite retry on weak** — when the best grade is `ambiguous`, the
+   query is rewritten deterministically (question/filler stopwords stripped) and
+   retrieved once more; `crag.rewritten_query`, `crag.retried`,
+   `crag.retry_verdict` and `crag.retry_best_rerank_score` report what happened.
+   If the retry is `found`, its results are returned with the original `query`.
+4. **Abstain and escalate on not_found** — `verdict=not_found`
+   (`action=abstain`): do not claim the feature exists or is missing from the
+   index alone; escalate by searching the repository/code directly or launching
+   an agent. If the item is then found in the repository, that is a
+   documentation/registry gap: document it and add a golden question. A still
+   `weak` result (`action=verify`) stays unconfirmed and must be verified in
+   code or docs.
+
+Nearest neighbours are still returned on `weak`/`not_found` for inspection, but
+callers must follow the verdict. Grading uses the existing rerank scores (no
+extra model call, effectively zero added latency); the retry adds one search
+pass only on `weak`. The engine ships no LangChain/LangGraph dependency: CRAG is
+implemented directly over FlowIntel's calibrated retrieval stack.
 
 Each result carries a citation with path, spec (when known), heading/symbol
 anchor and the indexed commit SHA. HTTP mode additionally serves `GET /health`
@@ -200,9 +221,13 @@ flowintel --config config/example.json eval-gate --report reports/gate.json
 
 `eval-gate` scores each positive question at top-3 by expected path, checks
 each negative question expects a `not_found` verdict, enforces both directions
-of the thresholds, writes the per-question report, and exits non-zero on a
-failed threshold. Other helpers:
+of the thresholds, writes the per-question report (including the CRAG
+confusion matrix: correct answers, correct abstentions, false abstentions and
+false answers), and exits non-zero on a failed threshold. Other helpers:
 
+- `evaluate_crag(index, questions, negatives)` in `flowintel.eval` — run the
+  full CRAG answer/abstain evaluation and return the confusion matrix,
+  first-pass verdicts, retry recovery and latency summary.
 - `benchmark-models` — compare configured embedding models on the same corpus
   and golden questions.
 - `rerank_rrf_weight`, `boost_weights`, registry entries and golden expected
@@ -220,7 +245,7 @@ failed threshold. Other helpers:
 | `flowintel/store_sqlite.py` | sqlite-vec + FTS5 store, RRF fusion, per-source-type boost weights, incremental delete/insert |
 | `flowintel/store_lancedb.py` | LanceDB + native FTS comparison store |
 | `flowintel/indexer.py` | Full build, hash-incremental refresh, branch backstop, atomic version symlink switch |
-| `flowintel/query.py` | Read-only hybrid query layer with RRF + rerank blend and citations |
+| `flowintel/query.py` | Read-only hybrid query layer with RRF + rerank blend, CRAG grading/rewrite retry, verdicts and citations |
 | `flowintel/mcp_server.py` | Read-only MCP server (stdio and Streamable HTTP) plus `/health` and `/query` |
 | `flowintel/eval.py` | Golden-question regression gate and embedding model benchmark |
 | `flowintel/premade_eval.py` | Premade tool evaluation adapters (`--tool self-test`) |

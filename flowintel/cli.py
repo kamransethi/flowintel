@@ -126,13 +126,23 @@ def main(argv: list[str] | None = None) -> int:
             _print_json(res)
         else:
             print(
-                f"verdict: {res['verdict']}  best_rerank: {res['best_rerank_score']}  "
-                f"best_rrf: {res['best_rrf_score']}  indexed_develop_sha: {res['indexed_develop_sha']}  "
-                f"version: {res['index_version']}  model: {res['model']}"
+                f"verdict: {res['verdict']}  action: {res['action']}  "
+                f"best_rerank: {res['best_rerank_score']}  best_rrf: {res['best_rrf_score']}  "
+                f"indexed_develop_sha: {res['indexed_develop_sha']}  version: {res['index_version']}  "
+                f"model: {res['model']}  latency_ms: {res['latency_ms']}"
             )
+            crag = res["crag"]
+            if crag["retried"]:
+                print(
+                    f"crag: retried once with rewritten query: {crag['rewritten_query']!r}  "
+                    f"(initial verdict {crag['initial_verdict']}, retry verdict {crag['retry_verdict']})"
+                )
             print(res["guidance"])
             for i, r in enumerate(res["results"], 1):
-                print(f"{i}. [{r['source_type']}] {r.get('title') or r['path']}  ({r['score']:.3f})")
+                print(
+                    f"{i}. [{r['source_type']}] grade={r.get('grade')} {r.get('title') or r['path']} "
+                    f"({r['score']:.3f})"
+                )
                 if r.get("feature") and r.get("feature") != r.get("title"):
                     print(f"   feature: {r['feature']}")
                 print(f"   path: {r['path']}  spec: {r['spec']}  commit: {r['commit']}")
