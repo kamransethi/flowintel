@@ -21,7 +21,7 @@ def build_server(config: ProjectConfig, index_dir: Path | None = None):
     index = KnowledgeIndex(config, index_dir, rerank=True)
     name = config.name
     instructions = (
-        f"Read-only {name} knowledge index. Before saying a {name} feature is missing, call "
+        f"Read-only FlowIntel knowledge index for {name}. Before saying a {name} feature is missing, call "
         "search_capabilities and check the capability registry. Every result carries a citation "
         "with path, spec and the indexed commit SHA."
     )
